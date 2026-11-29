@@ -1,0 +1,4 @@
+<resources>
+
+    <style name="Theme.QuickShareTV" parent="Theme.AppCompat.DayNight.NoActionBar" />
+</resources>
