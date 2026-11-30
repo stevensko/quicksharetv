@@ -119,6 +119,7 @@ class QuickShareServer(
         var sessionSenderName: String? = null
         var sessionAttemptedFileName: String? = null
         var errorMessage: String? = null
+        var transferAttemptNotified = false
         var keepAliveJob: Job? = null
         var consentJob: Job? = null
         var upgradeJob: Job? = null
@@ -160,6 +161,7 @@ class QuickShareServer(
                 "Incoming Quick Share connection from $senderName ($senderDeviceType, id=$peerEndpointId, remote=${initialSocket.remoteSocketAddress}, rcvBuf=${initialSocket.receiveBufferSize}, mediums=$peerRequestedMediums)"
             )
             onTransferAttempted()
+            transferAttemptNotified = true
 
             // 2. UKEY2 Responder Handshake (P256_SHA512)
             val handshake = Ukey2Handshake.forResponder(Ukey2Handshake.HandshakeCipher.P256_SHA512)
@@ -657,8 +659,11 @@ class QuickShareServer(
                         if (!ENABLE_WIFI_BANDWIDTH_UPGRADE) {
                             Log.d(
                                 TAG,
-                                "Ignoring BANDWIDTH_UPGRADE_RETRY (mediums=$retryMediums); staying on WIFI_LAN"
+                                "Declining BANDWIDTH_UPGRADE_RETRY (mediums=$retryMediums); staying on WIFI_LAN"
                             )
+                            runCatching {
+                                sendEncrypted(QuickShareFraming.buildUpgradeFailureFrame())
+                            }
                         } else {
                             Log.i(
                                 TAG,
@@ -789,7 +794,9 @@ class QuickShareServer(
             runCatching { channel.socket.close() }
             runCatching { channel.priorSocket?.close() }
             wifiUpgradeRef.getAndSet(null)?.stop()
-            onSessionEnded(sessionSenderName, sessionAttemptedFileName, errorMessage)
+            if (transferAttemptNotified) {
+                onSessionEnded(sessionSenderName, sessionAttemptedFileName, errorMessage)
+            }
         }
     }
 
@@ -1200,7 +1207,7 @@ class QuickShareServer(
         private const val DISK_WRITE_CHANNEL_CAPACITY = 32
         private const val HANDSHAKE_TIMEOUT_MS = 30_000
         private const val PRIOR_CHANNEL_DRAIN_TIMEOUT_MS = 4_000L
-        private const val PROGRESS_THROTTLE_MS = 150L
+        private const val PROGRESS_THROTTLE_MS = 400L
         private const val SPEED_SAMPLE_WINDOW_MS = 250L
         // Disabled on Android TV: single-radio STA (wlan0) + P2P/Hotspot (p2p-wlan0-0) fails
         // client association on common TV Wi-Fi drivers, causing 6-30s stalls and UPGRADE_FAILURE.

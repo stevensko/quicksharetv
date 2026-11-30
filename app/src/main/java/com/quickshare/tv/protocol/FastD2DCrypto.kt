@@ -22,15 +22,15 @@ import javax.crypto.spec.SecretKeySpec
  * instances with zero-copy Protobuf framing on the streaming hot loop.
  */
 class FastD2DCrypto private constructor(
-    private val encodeMasterKey: ByteArray,
+    encodeMasterKey: ByteArray,
     decodeMasterKey: ByteArray,
     initialEncodeSequenceNumber: Int,
     initialDecodeSequenceNumber: Int
 ) {
     /**
-     * Zero-copy slice into a decrypted plaintext buffer returned by [decodeSlice].
+     * Zero-copy slice into the reusable decrypted plaintext buffer (used only while holding [decodeLock]).
      */
-    class ByteSlice(
+    private class ByteSlice(
         val bytes: ByteArray,
         val offset: Int,
         val length: Int
@@ -100,17 +100,17 @@ class FastD2DCrypto private constructor(
         encodeCipher.init(Cipher.ENCRYPT_MODE, encodeAesKey, IvParameterSpec(ivScratch))
         val encryptedBody = encodeCipher.doFinal(d2dBytes)
 
-        // 3. Serialize Header { 1: HMAC_SHA256, 2: AES_256_CBC, 4: decryption_key_id, 5: iv, 6: public_metadata }
+        // 3. Serialize Header { 1: HMAC_SHA256, 2: AES_256_CBC, 5: iv, 6: public_metadata }
+        // Omit field 4 (decryption_key_id): D2D v1 derives keys from the handshake and never
+        // needs key IDs on the wire (upstream ukey2-kmp mistakenly wrote the raw encodeKey here).
         val headerSize = CodedOutputStream.computeEnumSize(1, SIG_SCHEME_HMAC_SHA256) +
             CodedOutputStream.computeEnumSize(2, ENC_SCHEME_AES_256_CBC) +
-            CodedOutputStream.computeByteArraySize(4, encodeMasterKey) +
             CodedOutputStream.computeByteArraySize(5, ivScratch) +
             CodedOutputStream.computeByteArraySize(6, GCM_METADATA_BYTES)
         val headerBytes = ByteArray(headerSize)
         val headerOut = CodedOutputStream.newInstance(headerBytes)
         headerOut.writeEnum(1, SIG_SCHEME_HMAC_SHA256)
         headerOut.writeEnum(2, ENC_SCHEME_AES_256_CBC)
-        headerOut.writeByteArray(4, encodeMasterKey)
         headerOut.writeByteArray(5, ivScratch)
         headerOut.writeByteArray(6, GCM_METADATA_BYTES)
         headerOut.checkNoSpaceLeft()
@@ -160,15 +160,6 @@ class FastD2DCrypto private constructor(
     ): T = synchronized(decodeLock) {
         val slice = decodeIntoScratchLocked(message, length)
         consumer(slice.bytes, slice.offset, slice.length)
-    }
-
-    /**
-     * Verifies and decrypts a UKEY2 v1 `SecureMessage` from `message[0..length)` and returns
-     * a zero-copy [ByteSlice] pointing into the reusable decrypted scratch buffer.
-     * Single-threaded callers only; concurrent callers should use [decodeWith].
-     */
-    fun decodeSlice(message: ByteArray, length: Int = message.size): ByteSlice = synchronized(decodeLock) {
-        decodeIntoScratchLocked(message, length)
     }
 
     private fun decodeIntoScratchLocked(message: ByteArray, length: Int): ByteSlice {

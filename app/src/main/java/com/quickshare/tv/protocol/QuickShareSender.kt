@@ -16,12 +16,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -36,6 +40,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class QuickShareSender(
     context: Context,
@@ -218,13 +223,13 @@ class QuickShareSender(
         var socket: Socket? = null
         var keepAliveJob: Job? = null
         var streamingReaderJob: Job? = null
+        var writerJob: Job? = null
 
         try {
+            // Leave SO_RCVBUF / SO_SNDBUF unset so Linux TCP auto-tuning scales cleanly.
             socket = Socket().apply {
                 tcpNoDelay = true
                 keepAlive = true
-                receiveBufferSize = QuickShareFraming.IO_BUFFER_SIZE
-                sendBufferSize = QuickShareFraming.IO_BUFFER_SIZE
                 connect(InetSocketAddress(target.hostAddress, target.port), CONNECT_TIMEOUT_MS)
                 soTimeout = HANDSHAKE_TIMEOUT_MS
             }
@@ -395,6 +400,84 @@ class QuickShareSender(
             socket.soTimeout = 0
             val peerCanceled = AtomicBoolean(false)
 
+            // Stop handshake-phase keep-alive and wait for it to finish before switching to the
+            // pipelined writer so every post-ACCEPT frame enters the channel in strict UKEY2 order.
+            keepAliveJob.cancelAndJoin()
+            keepAliveJob = null
+
+            val encodeMutex = Mutex()
+            val outboundChannel = Channel<OutboundWireFrame>(capacity = SEND_PIPELINE_CAPACITY)
+            val writeError = AtomicReference<Throwable?>(null)
+
+            suspend fun enqueueEncrypted(
+                frame: OfflineWireFormatsProto.OfflineFrame,
+                flush: Boolean,
+                bytesSentAfterFrame: Long = -1L
+            ) {
+                writeError.get()?.let { throw it }
+                encodeMutex.withLock {
+                    writeError.get()?.let { throw it }
+                    val wireBytes = QuickShareFraming.encryptFrame(crypto, frame)
+                    outboundChannel.send(
+                        OutboundWireFrame(
+                            wireBytes = wireBytes,
+                            flush = flush,
+                            bytesSentAfterFrame = bytesSentAfterFrame
+                        )
+                    )
+                }
+            }
+
+            var lastProgressMs = 0L
+            writerJob = scope.launch(Dispatchers.IO) {
+                try {
+                    for (item in outboundChannel) {
+                        if (item.flush) {
+                            QuickShareFraming.writeFrame(output, item.wireBytes)
+                        } else {
+                            QuickShareFraming.writeFrameBuffered(output, item.wireBytes)
+                        }
+                        if (item.bytesSentAfterFrame >= 0L) {
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastProgressMs >= PROGRESS_THROTTLE_MS ||
+                                item.bytesSentAfterFrame >= meta.size
+                            ) {
+                                lastProgressMs = now
+                                _sendState.value = SendState.Sending(
+                                    targetName = target.deviceName,
+                                    pinCode = pinCode,
+                                    fileName = meta.name,
+                                    bytesSent = item.bytesSentAfterFrame,
+                                    totalBytes = meta.size.coerceAtLeast(item.bytesSentAfterFrame)
+                                )
+                            }
+                        }
+                    }
+                    output.flush()
+                } catch (t: Throwable) {
+                    writeError.compareAndSet(null, t)
+                    outboundChannel.close(t)
+                }
+            }
+
+            keepAliveJob = scope.launch(Dispatchers.IO) {
+                while (isActive && !socket.isClosed) {
+                    delay(QuickShareFraming.KEEP_ALIVE_INTERVAL_MS)
+                    if (socket.isClosed) break
+                    try {
+                        enqueueEncrypted(
+                            QuickShareFraming.buildKeepAliveFrame(
+                                ack = false,
+                                seqNum = keepAliveSeq.getAndIncrement()
+                            ),
+                            flush = true
+                        )
+                    } catch (_: Throwable) {
+                        break
+                    }
+                }
+            }
+
             streamingReaderJob = scope.launch(Dispatchers.IO) {
                 try {
                     while (isActive && !socket.isClosed) {
@@ -403,12 +486,15 @@ class QuickShareSender(
                         when (incoming.v1.type) {
                             OfflineWireFormatsProto.V1Frame.FrameType.KEEP_ALIVE -> {
                                 if (!incoming.v1.keepAlive.ack) {
-                                    sendEncrypted(
-                                        QuickShareFraming.buildKeepAliveFrame(
-                                            ack = true,
-                                            seqNum = incoming.v1.keepAlive.seqNum
+                                    runCatching {
+                                        enqueueEncrypted(
+                                            QuickShareFraming.buildKeepAliveFrame(
+                                                ack = true,
+                                                seqNum = incoming.v1.keepAlive.seqNum
+                                            ),
+                                            flush = true
                                         )
-                                    )
+                                    }
                                 }
                             }
 
@@ -424,6 +510,9 @@ class QuickShareSender(
                                     OfflineWireFormatsProto.PayloadTransferFrame.ControlMessage.EventType.PAYLOAD_CANCELED
                                 ) {
                                     peerCanceled.set(true)
+                                    outboundChannel.close(
+                                        IOException("Transfer canceled by ${target.deviceName}")
+                                    )
                                     runCatching { socket.close() }
                                     break
                                 }
@@ -451,7 +540,6 @@ class QuickShareSender(
                 val bufferedFile = BufferedInputStream(rawStream, QuickShareFraming.IO_BUFFER_SIZE)
                 val chunkBuffer = ByteArray(QuickShareFraming.FILE_CHUNK_SIZE)
                 var offset = 0L
-                var lastProgressMs = 0L
 
                 while (true) {
                     if (peerCanceled.get()) {
@@ -469,20 +557,12 @@ class QuickShareSender(
                         isLastChunk = false,
                         fileName = meta.name
                     )
-                    sendEncrypted(chunkFrame)
                     offset += read
-
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastProgressMs >= PROGRESS_THROTTLE_MS || offset >= meta.size) {
-                        lastProgressMs = now
-                        _sendState.value = SendState.Sending(
-                            targetName = target.deviceName,
-                            pinCode = pinCode,
-                            fileName = meta.name,
-                            bytesSent = offset,
-                            totalBytes = meta.size.coerceAtLeast(offset)
-                        )
-                    }
+                    enqueueEncrypted(
+                        frame = chunkFrame,
+                        flush = false,
+                        bytesSentAfterFrame = offset
+                    )
                 }
 
                 val finalChunk = QuickShareFraming.buildFileChunkFrame(
@@ -494,12 +574,17 @@ class QuickShareSender(
                     isLastChunk = true,
                     fileName = meta.name
                 )
-                sendEncrypted(finalChunk)
+                enqueueEncrypted(finalChunk, flush = true)
             } ?: throw IOException("Unable to open selected file stream")
 
+            keepAliveJob.cancelAndJoin()
+            keepAliveJob = null
             runCatching {
-                sendEncrypted(QuickShareFraming.buildDisconnectionFrame())
+                enqueueEncrypted(QuickShareFraming.buildDisconnectionFrame(), flush = true)
             }
+            outboundChannel.close()
+            writerJob.join()
+            writeError.get()?.let { throw it }
             _sendState.value = SendState.Completed(target.deviceName, meta.name)
         } catch (ce: CancellationException) {
             _sendState.value = SendState.Idle
@@ -513,6 +598,7 @@ class QuickShareSender(
         } finally {
             keepAliveJob?.cancel()
             streamingReaderJob?.cancel()
+            writerJob?.cancel()
             runCatching { socket?.close() }
             releaseSendWifiLock()
             onTransferActiveChanged(false)
@@ -772,6 +858,12 @@ class QuickShareSender(
         }
     }
 
+    private class OutboundWireFrame(
+        val wireBytes: ByteArray,
+        val flush: Boolean,
+        val bytesSentAfterFrame: Long = -1L
+    )
+
     private data class OutgoingFileMeta(
         val name: String,
         val size: Long,
@@ -783,6 +875,7 @@ class QuickShareSender(
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val HANDSHAKE_TIMEOUT_MS = 30_000
         private const val RESPONSE_TIMEOUT_MS = 90_000
-        private const val PROGRESS_THROTTLE_MS = 150L
+        private const val PROGRESS_THROTTLE_MS = 400L
+        private const val SEND_PIPELINE_CAPACITY = 6
     }
 }

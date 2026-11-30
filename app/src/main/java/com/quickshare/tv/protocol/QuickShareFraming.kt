@@ -204,6 +204,12 @@ object QuickShareFraming {
         output.flush()
     }
 
+    @Throws(IOException::class)
+    fun writeFrameBuffered(output: DataOutputStream, payload: ByteArray) {
+        output.writeInt(payload.size)
+        output.write(payload)
+    }
+
     fun encryptFrame(
         context: D2DConnectionContext,
         frame: OfflineWireFormatsProto.OfflineFrame

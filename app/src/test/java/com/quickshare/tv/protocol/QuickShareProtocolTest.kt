@@ -466,5 +466,46 @@ class QuickShareProtocolTest {
         assertEquals(1, resp.safeToDisconnectVersion)
     }
 
+    @Test
+    fun fastD2DEncodeDoesNotLeakEncodeMasterKeyOnWire() {
+        val init = Ukey2Handshake.forInitiator(Ukey2Handshake.HandshakeCipher.P256_SHA512)
+        val resp = Ukey2Handshake.forResponder(Ukey2Handshake.HandshakeCipher.P256_SHA512)
+        resp.parseHandshakeMessage(init.getNextHandshakeMessage())
+        init.parseHandshakeMessage(resp.getNextHandshakeMessage())
+        resp.parseHandshakeMessage(init.getNextHandshakeMessage())
+        init.getVerificationString(QuickShareFraming.VERIFICATION_STRING_LENGTH)
+        resp.getVerificationString(QuickShareFraming.VERIFICATION_STRING_LENGTH)
+        init.verifyHandshake()
+        resp.verifyHandshake()
+
+        val initCtx = init.toConnectionContext()
+        val respCtx = resp.toConnectionContext()
+        val session = requireNotNull(initCtx.saveSession())
+        // UKEY2 v1 saved session layout: [version:1][encSeq:4][decSeq:4][encodeKey:32][decodeKey:32]
+        val encodeMasterKey = session.copyOfRange(9, 41)
+
+        val fastInit = FastD2DCrypto.fromConnectionContext(initCtx)
+        val payload = "secret-transfer-payload".encodeToByteArray()
+        val wireBytes = fastInit.encode(payload)
+
+        assertTrue(
+            "Encoded SecureMessage must not contain raw encodeMasterKey bytes in plaintext",
+            !containsSubarray(wireBytes, encodeMasterKey)
+        )
+        // Upstream ukey2-kmp decoder must still accept messages without Header.decryption_key_id
+        assertArrayEquals(payload, respCtx.decodeMessageFromPeer(wireBytes))
+    }
+
+    private fun containsSubarray(haystack: ByteArray, needle: ByteArray): Boolean {
+        if (needle.isEmpty() || needle.size > haystack.size) return false
+        outer@ for (i in 0..(haystack.size - needle.size)) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return true
+        }
+        return false
+    }
+
     private fun chunkDataCheck(bytes: ByteArray): ByteArray = bytes
 }
