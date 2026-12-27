@@ -18,8 +18,31 @@ android {
         versionName = "1.0"
     }
 
+    val keystoreFilePath = providers.environmentVariable("KEYSTORE_FILE").orNull
+    val keystorePassword = providers.environmentVariable("KEYSTORE_PASSWORD").orNull
+    val keystoreKeyAlias = providers.environmentVariable("KEY_ALIAS").orNull
+    val keystoreKeyPassword = providers.environmentVariable("KEY_PASSWORD").orNull
+    val hasReleaseSigning = !keystoreFilePath.isNullOrBlank() &&
+        !keystorePassword.isNullOrBlank() &&
+        !keystoreKeyAlias.isNullOrBlank() &&
+        !keystoreKeyPassword.isNullOrBlank()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(keystoreFilePath!!)
+                storePassword = keystorePassword
+                keyAlias = keystoreKeyAlias
+                keyPassword = keystoreKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
